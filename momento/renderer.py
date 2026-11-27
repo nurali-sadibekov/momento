@@ -15,7 +15,7 @@ from pathlib import Path
 
 from .audio_analysis import AnalysisError, analyse_beats
 from .domain import RenderRequest
-from .media import MediaToolError, MediaTools, build_ffmpeg_command, probe_duration
+from .media import MediaToolError, MediaTools, build_ffmpeg_command, hidden_window_kwargs, probe_duration
 from .timing import even_cuts, plan_cuts, quantize_to_frames
 
 log = logging.getLogger(__name__)
@@ -148,6 +148,7 @@ class VideoRenderer:
                 encoding="utf-8",
                 errors="replace",
                 bufsize=1,
+                **hidden_window_kwargs(),
             ) as process:
                 self._set_active_process(process)
                 stderr_tail: deque[str] = deque(maxlen=80)

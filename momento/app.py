@@ -39,8 +39,8 @@ class MomentoApp(ctk.CTk):
         ctk.set_appearance_mode("dark")
         super().__init__(fg_color=theme.BG)
         self.title(APP_NAME)
-        self.geometry("460x680")
-        self.minsize(420, 640)
+        self.geometry("640x480")
+        self.minsize(640, 480)
         self.fonts = theme.Fonts(self)
 
         self.images: tuple[Path, ...] = ()

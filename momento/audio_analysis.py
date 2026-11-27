@@ -21,6 +21,8 @@ from pathlib import Path
 import numpy as np
 from numpy.typing import NDArray
 
+from .media import hidden_window_kwargs
+
 SAMPLE_RATE = 22_050
 HOP = 256  # ~11.6 ms per envelope frame
 N_FFT = 1_024
@@ -60,7 +62,9 @@ def decode_audio(audio: Path, ffmpeg: str, on_process: ProcessHook | None = None
         "-vn", "-ac", "1", "-ar", str(SAMPLE_RATE), "-f", "s16le", "pipe:1",
     ]  # fmt: skip
     try:
-        process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL)
+        process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL,
+            **hidden_window_kwargs(),
+        )
     except OSError as exc:
         raise AnalysisError(f"Could not analyse the music: {exc}") from exc
     try:

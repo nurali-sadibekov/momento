@@ -7,6 +7,7 @@ from collections.abc import Sequence
 
 # Grid units in beats: sixteenth..quarter notes up to four bars apart.
 _UNITS = (32.0, 16.0, 8.0, 4.0, 2.0, 1.0, 0.5, 0.25)
+_MIN_UNITS_PER_PHOTO = 4
 
 
 def even_cuts(duration: float, image_count: int) -> tuple[float, ...]:
@@ -79,9 +80,12 @@ def plan_cuts(
     period = (beats[-1] - beats[0]) / (len(beats) - 1)
     share = duration / image_count
     chosen: list[float] | None = None
-    for unit in _UNITS:
-        if unit * period > share * 1.0001:
-            continue  # photos would have to be shorter than one grid unit
+    # Snapping to the grid makes photos last n or n+1 units. Prefer a grid fine
+    # enough (>= _MIN_UNITS_PER_PHOTO per photo) that lengths stay within ~25%
+    # of each other, so the slideshow doesn't lurch between short and long photos.
+    units = [u for u in _UNITS if u >= 1 and share >= _MIN_UNITS_PER_PHOTO * u * period * 0.9999]
+    units += [u for u in _UNITS if u not in units and u * period <= share * 1.0001]
+    for unit in units:
         phase = _best_phase(beats, strengths, unit, duration)
         grid = _candidates(beats, unit, phase, duration)
         if len(grid) >= cuts_needed:

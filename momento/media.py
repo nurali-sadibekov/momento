@@ -6,12 +6,20 @@ import json
 import re
 import shutil
 import subprocess
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from .domain import RenderRequest
+
+
+def hidden_window_kwargs() -> dict[str, int]:
+    """Popen/run options that stop Windows from flashing a console for child processes."""
+    if sys.platform == "win32":
+        return {"creationflags": subprocess.CREATE_NO_WINDOW}
+    return {}
 
 
 class MediaToolError(RuntimeError):
@@ -47,7 +55,7 @@ def probe_duration(audio: Path, tools: MediaTools) -> float:
     if tools.ffprobe:
         command = [tools.ffprobe, "-v", "error", "-show_entries", "format=duration", "-of", "json", str(audio)]
         try:
-            completed = subprocess.run(command, capture_output=True, text=True, timeout=60, check=False)
+            completed = subprocess.run(command, capture_output=True, text=True, timeout=60, check=False, **hidden_window_kwargs())
             payload = json.loads(completed.stdout) if completed.returncode == 0 else {}
             duration = float(payload.get("format", {}).get("duration", 0))
         except (OSError, subprocess.TimeoutExpired, ValueError, json.JSONDecodeError) as exc:
@@ -68,6 +76,7 @@ def _probe_with_ffmpeg(audio: Path, ffmpeg: str) -> float:
             text=True,
             timeout=120,
             check=False,
+            **hidden_window_kwargs(),
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
         raise MediaToolError(f"Could not inspect the audio file: {exc}") from exc
