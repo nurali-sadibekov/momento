@@ -62,7 +62,7 @@ if errorlevel 1 (
     goto :fail
 )
 
-"%VENV_PYTHON%" -c "import PIL" >nul 2>nul
+"%VENV_PYTHON%" -c "import PIL, numpy, customtkinter" >nul 2>nul
 if errorlevel 1 (
     echo [%APP_NAME%] Installing Momento and its Python dependencies...
     "%VENV_PYTHON%" -m pip install --disable-pip-version-check -e "%~dp0.[ffmpeg]"

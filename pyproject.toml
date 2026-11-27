@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "momento"
 version = "1.0.0"
-description = "A desktop slideshow video creator powered by Python, Tkinter, and FFmpeg."
+description = "A desktop slideshow video creator powered by Python, CustomTkinter, and FFmpeg."
 readme = "README.md"
 requires-python = ">=3.10"
 license = "MIT"
@@ -28,7 +28,7 @@ classifiers = [
   "Programming Language :: Python :: 3.14",
   "Topic :: Multimedia :: Video",
 ]
-dependencies = ["Pillow>=10.0"]
+dependencies = ["Pillow>=10.0", "numpy>=1.24", "customtkinter>=5.2"]
 
 [project.optional-dependencies]
 ffmpeg = ["imageio-ffmpeg>=0.5.1"]
@@ -37,12 +37,15 @@ dev = ["pytest>=8.0", "ruff>=0.6", "mypy>=1.11"]
 [project.gui-scripts]
 momento = "momento.__main__:main"
 
+[tool.setuptools.package-data]
+momento = ["assets/fonts/*"]
+
 [tool.setuptools.packages.find]
 include = ["momento*"]
 exclude = ["tests*"]
 
 [tool.ruff]
-line-length = 100
+line-length = 120
 target-version = "py310"
 
 [tool.ruff.lint]
@@ -61,3 +64,7 @@ warn_unused_ignores = true
 no_implicit_optional = true
 check_untyped_defs = true
 
+
+[[tool.mypy.overrides]]
+module = ["customtkinter", "imageio_ffmpeg"]
+ignore_missing_imports = true

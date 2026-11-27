@@ -8,7 +8,9 @@ from pathlib import Path
 
 from .config import (
     MAX_DIMENSION,
+    MAX_FPS,
     MIN_DIMENSION,
+    MIN_FPS,
     SUPPORTED_IMAGE_SUFFIXES,
 )
 
@@ -53,10 +55,10 @@ class RenderRequest:
                 raise ValidationError(f"Image is missing or unsupported: {path}")
         if not self.audio.is_file():
             raise ValidationError(f"The selected audio file does not exist: {self.audio}")
-        if self.output.suffix.lower() != ".mp4":
-            raise ValidationError("The output filename must end in .mp4.")
         if self.output.resolve() in {path.resolve() for path in self.images}:
             raise ValidationError("The output file cannot overwrite one of the source images.")
+        if self.output.suffix.lower() != ".mp4":
+            raise ValidationError("The output filename must end in .mp4.")
         if self.width < MIN_DIMENSION or self.width > MAX_DIMENSION:
             raise ValidationError(f"Width must be between {MIN_DIMENSION} and {MAX_DIMENSION} pixels.")
         if self.height < MIN_DIMENSION or self.height > MAX_DIMENSION:
@@ -67,6 +69,5 @@ class RenderRequest:
             raise ValidationError("The selected resolution exceeds the 8K pixel limit.")
         if self.width % 2 or self.height % 2:
             raise ValidationError("Width and height must be even numbers for standard MP4 video.")
-        if self.fps < 1 or self.fps > 120:
-            raise ValidationError("Frame rate must be between 1 and 120 FPS.")
-
+        if self.fps < MIN_FPS or self.fps > MAX_FPS:
+            raise ValidationError(f"Frame rate must be between {MIN_FPS} and {MAX_FPS} FPS.")

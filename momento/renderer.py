@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import os
 import shutil
 import subprocess
@@ -12,9 +13,12 @@ from collections import deque
 from collections.abc import Callable
 from pathlib import Path
 
-from .audio_analysis import choose_cut_points
+from .audio_analysis import AnalysisError, analyse_beats
 from .domain import RenderRequest
 from .media import MediaToolError, MediaTools, build_ffmpeg_command, probe_duration
+from .timing import even_cuts, plan_cuts, quantize_to_frames
+
+log = logging.getLogger(__name__)
 
 
 class RenderError(RuntimeError):
@@ -30,7 +34,7 @@ class VideoRenderer:
     def __init__(self, tools: MediaTools) -> None:
         self._tools = tools
         self._process: subprocess.Popen[str] | None = None
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
         self._cancel_requested = threading.Event()
         self._running = False
         self._last_progress = 0.0
@@ -63,23 +67,9 @@ class VideoRenderer:
             manifest = scratch / "images.ffconcat"
             started = time.monotonic()
             self._last_progress = 0.0
-            on_progress(0.0, "Listening for beats and musical attacks…")
-            try:
-                cut_points = choose_cut_points(
-                    request.audio,
-                    self._tools.ffmpeg,
-                    duration,
-                    len(request.images),
-                    on_process=self._set_active_process,
-                )
-            except RuntimeError:
-                if self._cancel_requested.is_set():
-                    raise RenderError("Rendering was cancelled.")
-                on_progress(0.0, "Beat detection unavailable; using even photo timing…")
-                cut_points = None
-            command = build_ffmpeg_command(
-                request, self._tools, duration, manifest, temporary_output, cut_points
-            )
+            on_progress(0.0, "Finding the beat…")
+            cut_points = self._plan_cuts(request, duration, on_progress)
+            command = build_ffmpeg_command(request, self._tools, duration, manifest, temporary_output, cut_points)
             self._run_process(command, duration, on_progress, progress_offset=0.0, progress_scale=99.0)
             if self._cancel_requested.is_set():
                 raise RenderError("Rendering was cancelled.")
@@ -96,6 +86,7 @@ class VideoRenderer:
         except OSError as exc:
             raise RenderError(f"Could not access the output or run FFmpeg: {exc}") from exc
         except Exception as exc:
+            log.exception("Unexpected render failure")
             raise RenderError(f"The render failed unexpectedly ({type(exc).__name__}): {exc}") from exc
         finally:
             self._set_active_process(None)
@@ -103,6 +94,25 @@ class VideoRenderer:
                 shutil.rmtree(scratch, ignore_errors=True)
             with self._lock:
                 self._running = False
+
+    def _plan_cuts(self, request: RenderRequest, duration: float, on_progress: ProgressCallback) -> tuple[float, ...]:
+        """Cut times on the beat; falls back to even, frame-aligned timing."""
+        count = len(request.images)
+        try:
+            beat_map = analyse_beats(request.audio, self._tools.ffmpeg, on_process=self._set_active_process)
+        except AnalysisError as exc:
+            if self._cancel_requested.is_set():
+                raise RenderError("Rendering was cancelled.") from exc
+            beat_map = None
+        if self._cancel_requested.is_set():
+            raise RenderError("Rendering was cancelled.")
+        try:
+            if beat_map is None:
+                on_progress(0.0, "No steady beat found. Spacing photos evenly.")
+                return quantize_to_frames(even_cuts(duration, count), duration, request.fps)
+            return plan_cuts(beat_map.beats, beat_map.strengths, duration, count, request.fps)
+        except ValueError as exc:
+            raise RenderError(str(exc)) from exc
 
     def _set_active_process(
         self,
@@ -176,12 +186,3 @@ class VideoRenderer:
             raise RenderError(f"Could not run FFmpeg: {exc}") from exc
         finally:
             self._set_active_process(None)
-
-
-def parse_ffmpeg_timestamp(value: str) -> float:
-    """Parse either FFmpeg progress microseconds or HH:MM:SS timestamps."""
-    if value.isdecimal():
-        return int(value) / 1_000_000
-    hours, minutes, seconds = value.split(":")
-    return int(hours) * 3600 + int(minutes) * 60 + float(seconds)
-

@@ -1,25 +1,22 @@
-from momento.audio_analysis import _estimate_beat_grid, choose_cut_points
+import numpy as np
+import pytest
+
+from momento.audio_analysis import SAMPLE_RATE, beats_from_samples
+from tests.synth import synth
 
 
-def test_beat_grid_recovers_repeating_half_second_pulse() -> None:
-    frame_seconds = 256 / 11_025
-    onset_strength = [0.0] * 430
-    for frame in range(22, len(onset_strength), 22):
-        onset_strength[frame] = 1.0
+@pytest.mark.parametrize("bpm", [90, 110, 128, 150])
+def test_beats_land_on_real_pulses(bpm: float) -> None:
+    samples, kicks = synth(bpm, jitter=0.004)
+    result = beats_from_samples(samples)
+    assert result is not None
+    # The tracker may pick the beat or its half/double (hi-hats sit on the off-beats).
+    ratio = result.bpm / bpm
+    assert min(abs(ratio - r) for r in (0.5, 1, 2)) < 0.03
+    pulses = np.sort(np.concatenate([kicks, kicks + 30 / bpm]))
+    errors = [np.abs(pulses - t).min() for t in result.beats[3:-3]]
+    assert max(errors) < 0.035
 
-    beats = _estimate_beat_grid(onset_strength, frame_seconds)
 
-    intervals = [right - left for left, right in zip(beats, beats[1:])]
-    assert len(intervals) >= 4
-    assert all(abs(interval - 0.5) < 0.03 for interval in intervals)
-
-
-def test_cut_points_stay_ordered_and_snap_near_music_attacks(monkeypatch) -> None:
-    monkeypatch.setattr(
-        "momento.audio_analysis._detect_onsets",
-        lambda _audio, _ffmpeg, _callback=None: [(1.01, 1.0), (2.02, 0.9), (3.03, 0.8)],
-    )
-
-    cuts = choose_cut_points("song.wav", "ffmpeg", duration=4, image_count=4)  # type: ignore[arg-type]
-
-    assert cuts == (1.01, 2.02, 3.03)
+def test_silence_has_no_beat() -> None:
+    assert beats_from_samples(np.zeros(SAMPLE_RATE * 20, dtype=np.float32)) is None

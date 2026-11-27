@@ -104,9 +104,9 @@ def build_concat_manifest(
         if len(cut_points) != len(images) - 1:
             raise ValueError("There must be exactly one cut between adjacent images.")
         boundaries = (0.0, *cut_points, duration)
-        if any(end <= start for start, end in zip(boundaries, boundaries[1:])):
+        if any(end <= start for start, end in zip(boundaries, boundaries[1:], strict=False)):
             raise ValueError("Cut points must be strictly increasing within the audio duration.")
-        image_durations = tuple(end - start for start, end in zip(boundaries, boundaries[1:]))
+        image_durations = tuple(end - start for start, end in zip(boundaries, boundaries[1:], strict=False))
     lines: list[str] = ["ffconcat version 1.0"]
     for image, image_duration in zip(images, image_durations, strict=True):
         lines.extend(
@@ -143,7 +143,11 @@ def build_ffmpeg_command(
     cut_points: tuple[float, ...] | None = None,
 ) -> list[str]:
     """Create an FFmpeg argv that reads photo files sequentially."""
-    build_concat_manifest(request.images, duration, manifest, cut_points, request.fps)
+    # FFmpeg's constant-frame-rate logic shows each new still one frame before
+    # its concat timestamp, so shift every cut one frame later to land exactly
+    # on the planned frame (verified by tests/test_render_sync.py).
+    shifted = tuple(cut + 1 / request.fps for cut in cut_points) if cut_points is not None else None
+    build_concat_manifest(request.images, duration, manifest, shifted, request.fps)
     graph = build_video_filter(request.width, request.height)
     return [
         tools.ffmpeg,
@@ -195,4 +199,3 @@ def build_ffmpeg_command(
         "-nostats",
         str(temporary_output),
     ]
-

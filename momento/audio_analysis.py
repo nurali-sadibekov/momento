@@ -1,214 +1,216 @@
-"""Lightweight audio-onset analysis for music-aware slideshow timing."""
+"""Beat tracking: decode audio, build an onset envelope, find tempo and beats.
+
+The pipeline follows the classic dynamic-programming beat tracker (Ellis, 2007):
+
+1. Decode to mono PCM with FFmpeg.
+2. Compute a log-spectral-flux onset envelope.
+3. Estimate the tempo from the envelope's autocorrelation.
+4. Track beats with dynamic programming so they follow the actual attacks while
+   staying evenly spaced.
+
+Everything after decoding is pure NumPy so it can be tested on synthetic audio.
+"""
 
 from __future__ import annotations
 
-import math
-import statistics
-import struct
 import subprocess
 from collections.abc import Callable
+from dataclasses import dataclass
 from pathlib import Path
 
-_SAMPLE_RATE = 11_025
-_FRAME_SAMPLES = 256  # about 23 ms per analysis frame
-_REFRACTORY_SECONDS = 0.14
+import numpy as np
+from numpy.typing import NDArray
+
+SAMPLE_RATE = 22_050
+HOP = 256  # ~11.6 ms per envelope frame
+N_FFT = 1_024
+FRAME_SECONDS = HOP / SAMPLE_RATE
+MIN_BPM, MAX_BPM = 60.0, 200.0
+_PRIOR_BPM = 120.0
+_TIGHTNESS = 100.0
+# Flux rises as the analysis window first touches an attack, about a quarter
+# window before the attack itself. Shift beats by that amount.
+_ATTACK_LATENCY = N_FFT / 4 / SAMPLE_RATE
+
+Floats = NDArray[np.float64]
+ProcessHook = Callable[["subprocess.Popen[bytes] | None"], None]
 
 
-def choose_cut_points(
-    audio: Path,
-    ffmpeg: str,
-    duration: float,
-    image_count: int,
-    on_process: Callable[[subprocess.Popen[bytes] | None], None] | None = None,
-) -> tuple[float, ...]:
-    """Place image cuts near musical attacks while retaining every image.
+@dataclass(frozen=True, slots=True)
+class BeatMap:
+    """Beat times in seconds, covering the whole track, with the tempo."""
 
-    Each ideal cut is one equal share of the song. A nearby beat or onset may
-    move it by at most 25% of that share, keeping pacing balanced.
-    """
-    if duration <= 0 or image_count < 1:
-        raise ValueError("Audio duration and image count must be positive.")
-    if image_count == 1:
-        return ()
-    onsets = _detect_onsets(audio, ffmpeg, on_process)
-    if not onsets:
-        return _even_cut_points(duration, image_count)
+    beats: tuple[float, ...]
+    bpm: float
+    strengths: tuple[float, ...] = ()
 
-    share = duration / image_count
-    window = share * 0.25
-    minimum_gap = min(0.05, share * 0.35)
-    selected: list[float] = []
-    for index in range(1, image_count):
-        target = index * share
-        lower = max(target - window, (selected[-1] + minimum_gap) if selected else minimum_gap)
-        remaining = image_count - index
-        upper = min(target + window, duration - remaining * minimum_gap)
-        candidates = [(time, strength) for time, strength in onsets if lower <= time <= upper]
-        if not candidates:
-            selected.append(min(upper, max(lower, target)))
-            continue
-        best_time, _ = max(
-            candidates,
-            key=lambda event: 0.65 * (1 - abs(event[0] - target) / max(window, 1e-9))
-            + 0.35 * event[1],
-        )
-        selected.append(best_time)
-    return tuple(selected)
+    @property
+    def period(self) -> float:
+        return 60.0 / self.bpm
 
 
-def _even_cut_points(duration: float, image_count: int) -> tuple[float, ...]:
-    share = duration / image_count
-    return tuple(index * share for index in range(1, image_count))
+class AnalysisError(RuntimeError):
+    """The audio could not be decoded or analysed."""
 
 
-def _detect_onsets(
-    audio: Path,
-    ffmpeg: str,
-    on_process: Callable[[subprocess.Popen[bytes] | None], None] | None = None,
-) -> list[tuple[float, float]]:
-    """Decode small mono PCM chunks and find local energy/attack peaks."""
+def decode_audio(audio: Path, ffmpeg: str, on_process: ProcessHook | None = None) -> NDArray[np.float32]:
+    """Decode any FFmpeg-readable file to mono float samples at ``SAMPLE_RATE``."""
     command = [
-        ffmpeg,
-        "-hide_banner",
-        "-loglevel",
-        "error",
-        "-i",
-        str(audio),
-        "-vn",
-        "-ac",
-        "1",
-        "-ar",
-        str(_SAMPLE_RATE),
-        "-f",
-        "s16le",
-        "pipe:1",
-    ]
+        ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin", "-i", str(audio),
+        "-vn", "-ac", "1", "-ar", str(SAMPLE_RATE), "-f", "s16le", "pipe:1",
+    ]  # fmt: skip
     try:
-        process = subprocess.Popen(
-            command,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
-            stdin=subprocess.DEVNULL,
-        )
+        process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL)
     except OSError as exc:
-        raise RuntimeError(f"Could not analyze the music track: {exc}") from exc
-
-    energies: list[float] = []
-    edges: list[float] = []
-    pending = bytearray()
-    frame_bytes = _FRAME_SAMPLES * 2
+        raise AnalysisError(f"Could not analyse the music: {exc}") from exc
     try:
         if on_process:
             on_process(process)
-        assert process.stdout is not None
-        while block := process.stdout.read(64 * 1024):
-            pending.extend(block)
-            complete = len(pending) // frame_bytes
-            if not complete:
-                continue
-            usable = complete * frame_bytes
-            samples = struct.unpack(f"<{complete * _FRAME_SAMPLES}h", pending[:usable])
-            for frame_index in range(complete):
-                start = frame_index * _FRAME_SAMPLES
-                frame = samples[start : start + _FRAME_SAMPLES]
-                square_sum = sum(value * value for value in frame)
-                energies.append(math.sqrt(square_sum / _FRAME_SAMPLES) / 32768)
-                edge_sum = sum(abs(frame[offset] - frame[offset - 1]) for offset in range(1, len(frame)))
-                edges.append(edge_sum / (len(frame) - 1) / 65536)
-            del pending[:usable]
-        return_code = process.wait()
+        raw, _ = process.communicate()
     finally:
         if process.poll() is None:
             process.kill()
             process.wait()
         if on_process:
             on_process(None)
-        if process.stdout:
-            process.stdout.close()
-    if return_code != 0:
-        raise RuntimeError("FFmpeg could not decode the track for beat analysis.")
-    if len(energies) < 3:
-        return []
-
-    changes = [0.0]
-    for index in range(1, len(energies)):
-        energy_rise = max(0.0, energies[index] - energies[index - 1])
-        edge_rise = max(0.0, edges[index] - edges[index - 1])
-        changes.append(energy_rise + edge_rise * 0.8)
-    smoothed = [
-        sum(changes[max(0, index - 1) : min(len(changes), index + 2)])
-        / len(changes[max(0, index - 1) : min(len(changes), index + 2)])
-        for index in range(len(changes))
-    ]
-    positive = sorted(value for value in smoothed if value > 0)
-    if not positive:
-        return []
-    percentile = positive[int((len(positive) - 1) * 0.68)]
-    mean = statistics.fmean(positive)
-    deviation = statistics.pstdev(positive) if len(positive) > 1 else 0.0
-    threshold = max(percentile * 0.65, mean + deviation * 0.2)
-    raw_peaks = [
-        (index * _FRAME_SAMPLES / _SAMPLE_RATE, smoothed[index])
-        for index in range(1, len(smoothed) - 1)
-        if smoothed[index] >= threshold
-        and smoothed[index] >= smoothed[index - 1]
-        and smoothed[index] > smoothed[index + 1]
-    ]
-    # Keep the strongest attack in each short neighborhood.
-    accepted: list[tuple[float, float]] = []
-    for time, strength in sorted(raw_peaks, key=lambda item: item[1], reverse=True):
-        if all(abs(time - kept_time) >= _REFRACTORY_SECONDS for kept_time, _ in accepted):
-            accepted.append((time, strength))
-    if not accepted:
-        return []
-    peak_max = max(strength for _, strength in accepted)
-    onset_events = sorted((time, strength / peak_max) for time, strength in accepted)
-    beat_events = _estimate_beat_grid(smoothed, _FRAME_SAMPLES / _SAMPLE_RATE)
-    if beat_events:
-        return sorted(onset_events + [(time, 0.7) for time in beat_events])
-    return onset_events
+    if process.returncode != 0:
+        raise AnalysisError("FFmpeg could not decode the music for analysis.")
+    return np.frombuffer(raw[: len(raw) // 2 * 2], dtype="<i2").astype(np.float32) / 32768.0
 
 
-def _estimate_beat_grid(onset_strength: list[float], frame_seconds: float) -> list[float]:
-    """Estimate a regular beat grid from the onset envelope autocorrelation."""
-    if len(onset_strength) < 2:
-        return []
-    mean = statistics.fmean(onset_strength)
-    signal = [value - mean for value in onset_strength]
-    min_lag = max(1, round(0.33 / frame_seconds))  # up to about 180 BPM
-    max_lag = min(round(1.0 / frame_seconds), len(signal) // 2)  # down to about 60 BPM
-    if min_lag >= max_lag:
-        return []
+def onset_envelope(samples: NDArray[np.float32]) -> Floats:
+    """Half-wave-rectified log-spectral flux across log-spaced bands."""
+    if len(samples) < N_FFT:
+        return np.zeros(0)
+    padded = np.pad(samples, (N_FFT // 2, N_FFT // 2), mode="reflect")
+    windows = np.lib.stride_tricks.sliding_window_view(padded, N_FFT)[::HOP]
+    hann = np.hanning(N_FFT).astype(np.float32)
 
-    correlations: list[tuple[int, float]] = []
-    for lag in range(min_lag, max_lag + 1):
-        left, right = signal[:-lag], signal[lag:]
-        dot = sum(a * b for a, b in zip(left, right, strict=True))
-        left_energy = sum(value * value for value in left)
-        right_energy = sum(value * value for value in right)
-        denom = (left_energy * right_energy) ** 0.5
-        score = dot / denom if denom else 0.0
-        correlations.append((lag, score))
-    # Prefer a slower pulse when a strong harmonic (e.g. every second beat)
-    # has nearly the same correlation as the fundamental period.
-    best_lag, best_score = max(correlations, key=lambda item: item[1] * (1 + item[0] / max_lag * 0.025))
-    if best_lag == 0 or best_score < 0.12:
-        return []
+    bins = np.fft.rfftfreq(N_FFT, 1 / SAMPLE_RATE)
+    edges = np.unique(np.searchsorted(bins, np.geomspace(40.0, min(10_000.0, SAMPLE_RATE / 2 - 1), 33)))
+    bands = np.empty((len(windows), len(edges) - 1), dtype=np.float64)
+    for start in range(0, len(windows), 2048):  # chunked to bound memory
+        spectrum = np.abs(np.fft.rfft(windows[start : start + 2048] * hann, axis=1))
+        log_spectrum = np.log1p(100.0 * spectrum)
+        sums = np.add.reduceat(log_spectrum, edges[:-1], axis=1)
+        bands[start : start + 2048] = sums[:, : len(edges) - 1] / np.diff(edges)
+    flux = np.maximum(0.0, np.diff(bands, axis=0, prepend=bands[:1])).mean(axis=1)
+    return flux
 
-    phase_scores = [0.0] * best_lag
-    for frame, strength in enumerate(onset_strength):
-        phase_scores[frame % best_lag] += max(0.0, strength - mean)
-    phase_scores = [
-        phase_scores[(phase - 1) % best_lag]
-        + phase_scores[phase]
-        + phase_scores[(phase + 1) % best_lag]
-        for phase in range(best_lag)
-    ]
-    phase = max(range(best_lag), key=phase_scores.__getitem__)
-    first_beat = phase * frame_seconds
-    period = best_lag * frame_seconds
-    analysis_duration = len(signal) * frame_seconds
-    beat_count = int((analysis_duration - first_beat) / period)
-    if beat_count < 1:
-        return []
-    return [first_beat + index * period for index in range(beat_count + 1)]
+
+def _normalise(envelope: Floats) -> Floats:
+    """Remove the slow-moving floor and scale to unit deviation."""
+    if len(envelope) == 0:
+        return envelope
+    width = max(3, round(0.5 / FRAME_SECONDS))
+    floor = np.convolve(envelope, np.ones(width) / width, mode="same")
+    centred = np.maximum(0.0, envelope - floor)
+    deviation = centred.std()
+    return centred / deviation if deviation > 1e-12 else centred
+
+
+def estimate_period(envelope: Floats) -> float | None:
+    """Return the beat period in envelope frames, or ``None`` without a pulse."""
+    n = len(envelope)
+    min_lag = int(60.0 / MAX_BPM / FRAME_SECONDS)
+    max_lag = int(60.0 / MIN_BPM / FRAME_SECONDS)
+    if n < max_lag * 3 or not envelope.any():
+        return None
+    size = 1 << (2 * n - 1).bit_length()
+    spectrum = np.fft.rfft(envelope - envelope.mean(), size)
+    corr = np.fft.irfft(np.abs(spectrum) ** 2, size)[: max_lag * 4 + 2]
+    corr /= corr[0] if corr[0] > 0 else 1.0
+    lags = np.arange(min_lag, max_lag + 1)
+    # Reinforce with the double and half period: a true pulse repeats at multiples.
+    score = corr[lags] + 0.5 * corr[lags * 2] + 0.25 * corr[lags * 4]
+    bpm = 60.0 / (lags * FRAME_SECONDS)
+    prior = np.exp(-0.5 * (np.log2(bpm / _PRIOR_BPM) / 1.0) ** 2)
+    weighted = score * prior
+    best = int(np.argmax(weighted))
+    if corr[lags[best]] < 0.05:
+        return None
+    lag = float(lags[best])
+    if 0 < best < len(lags) - 1:  # parabolic interpolation for sub-frame accuracy
+        left, mid, right = corr[lags[best] - 1], corr[lags[best]], corr[lags[best] + 1]
+        denominator = left - 2 * mid + right
+        if denominator < 0:
+            lag += 0.5 * (left - right) / denominator
+    return lag
+
+
+def track_beats(envelope: Floats, period: float) -> Floats:
+    """Dynamic-programming beat tracker; returns beat frame indices."""
+    n = len(envelope)
+    kernel_half = max(1, round(period / 32))
+    kernel = np.exp(-0.5 * (np.arange(-kernel_half, kernel_half + 1) / (kernel_half / 2 + 1e-9)) ** 2)
+    local = np.convolve(envelope, kernel, mode="same")
+
+    offsets = np.arange(round(period / 2), round(2 * period) + 1)
+    penalty = -_TIGHTNESS * np.log(offsets / period) ** 2
+    cumulative = np.zeros(n)
+    backlink = np.full(n, -1, dtype=np.int64)
+    first_beat_limit = round(2 * period)
+    for i in range(n):
+        previous = i - offsets
+        valid = previous >= 0
+        if valid.any():
+            candidates = cumulative[previous[valid]] + penalty[valid]
+            top = int(np.argmax(candidates))
+            if candidates[top] > 0 or i >= first_beat_limit:
+                cumulative[i] = local[i] + max(candidates[top], 0.0)
+                if candidates[top] > 0:
+                    backlink[i] = previous[valid][top]
+                continue
+        cumulative[i] = local[i]
+
+    tail_start = max(0, n - round(1.5 * period))
+    index = tail_start + int(np.argmax(cumulative[tail_start:]))
+    beats = [index]
+    while backlink[index] >= 0:
+        index = int(backlink[index])
+        beats.append(index)
+    return np.asarray(beats[::-1], dtype=np.float64)
+
+
+def _extend(beats: Floats, period: float, duration: float) -> Floats:
+    """Extrapolate the grid back to t=0 and forward to the end of the track."""
+    if len(beats) >= 2:
+        head = float(np.median(np.diff(beats[: min(len(beats), 9)])))
+        tail = float(np.median(np.diff(beats[-9:])))
+    else:
+        head = tail = period
+    before = []
+    t = float(beats[0]) - head
+    while t > -1e-6:
+        before.append(t)
+        t -= head
+    after = []
+    t = float(beats[-1]) + tail
+    while t < duration - 1e-6:
+        after.append(t)
+        t += tail
+    return np.asarray([*before[::-1], *beats, *after])
+
+
+def beats_from_samples(samples: NDArray[np.float32]) -> BeatMap | None:
+    """Analyse decoded audio. Returns ``None`` when no steady pulse is found."""
+    duration = len(samples) / SAMPLE_RATE
+    envelope = _normalise(onset_envelope(samples))
+    period = estimate_period(envelope)
+    if period is None:
+        return None
+    frames = track_beats(envelope, period)
+    if len(frames) < 4:
+        return None
+    times = _extend(frames * FRAME_SECONDS + _ATTACK_LATENCY, period * FRAME_SECONDS, duration)
+    times = times[(times > 0) & (times < duration)]
+    if len(times) < 2:
+        return None
+    strengths = envelope[np.clip(np.rint(times / FRAME_SECONDS).astype(int), 0, len(envelope) - 1)]
+    bpm = 60.0 / float(np.median(np.diff(times)))
+    return BeatMap(tuple(map(float, times)), bpm, tuple(map(float, strengths)))
+
+
+def analyse_beats(audio: Path, ffmpeg: str, on_process: ProcessHook | None = None) -> BeatMap | None:
+    """Decode ``audio`` and find its beats."""
+    return beats_from_samples(decode_audio(audio, ffmpeg, on_process))

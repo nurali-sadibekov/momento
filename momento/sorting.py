@@ -16,4 +16,3 @@ def natural_key(path: Path) -> tuple[str | int, ...]:
 def natural_sorted(paths: list[Path]) -> list[Path]:
     """Sort paths by filename, with numeric portions in numeric order."""
     return sorted(paths, key=natural_key)
-

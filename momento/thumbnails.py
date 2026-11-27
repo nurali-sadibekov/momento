@@ -1,18 +1,17 @@
-"""Safe image discovery and thumbnail generation."""
+"""Safe image discovery."""
 
 from __future__ import annotations
 
 from pathlib import Path
 
-from PIL import Image, ImageOps, UnidentifiedImageError
+from PIL import Image, UnidentifiedImageError
 
-from .config import SUPPORTED_IMAGE_SUFFIXES, THUMBNAIL_SIZE
+from .config import SUPPORTED_IMAGE_SUFFIXES
+from .sorting import natural_sorted
 
 
 def discover_images(folder: Path) -> list[Path]:
     """Return valid image files directly inside ``folder`` in natural order."""
-    from .sorting import natural_sorted
-
     if not folder.is_dir():
         return []
     images = [
@@ -31,18 +30,3 @@ def is_readable_image(path: Path) -> bool:
         return True
     except (OSError, UnidentifiedImageError, ValueError, Image.DecompressionBombError):
         return False
-
-
-def create_thumbnail(path: Path) -> Image.Image:
-    """Return an oriented RGB thumbnail on a neutral background."""
-    with Image.open(path) as image:
-        frame = image.copy()
-        if getattr(frame, "is_animated", False):
-            frame.seek(0)
-            frame = frame.copy()
-        frame = ImageOps.exif_transpose(frame).convert("RGB")
-        frame.thumbnail(THUMBNAIL_SIZE, Image.Resampling.LANCZOS)
-        thumbnail = Image.new("RGB", THUMBNAIL_SIZE, "#1e293b")
-        thumbnail.paste(frame, ((THUMBNAIL_SIZE[0] - frame.width) // 2, (THUMBNAIL_SIZE[1] - frame.height) // 2))
-        return thumbnail
-

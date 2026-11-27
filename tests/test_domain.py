@@ -47,4 +47,3 @@ def test_request_cannot_overwrite_source_image(tmp_path: Path) -> None:
     request = make_request(tmp_path, output=image)
     with pytest.raises(ValidationError, match="source images"):
         request.validate()
-

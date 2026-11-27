@@ -42,4 +42,3 @@ def test_tools_are_a_small_immutable_value() -> None:
     tools = MediaTools("ffmpeg", "ffprobe")
     assert tools.ffmpeg == "ffmpeg"
     assert tools.ffprobe == "ffprobe"
-
