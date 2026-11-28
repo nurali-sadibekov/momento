@@ -110,7 +110,12 @@ class VideoRenderer:
             if beat_map is None:
                 on_progress(0.0, "No steady beat found. Spacing photos evenly.")
                 return quantize_to_frames(even_cuts(duration, count), duration, request.fps)
-            return plan_cuts(beat_map.beats, beat_map.strengths, duration, count, request.fps)
+            cuts = plan_cuts(
+                beat_map.beats, beat_map.strengths, duration, count, request.fps, energy=beat_map.energy
+            )
+            lengths = [round(b - a, 2) for a, b in zip((0.0, *cuts), (*cuts, duration), strict=True)]
+            log.info("Beat map: %.1f BPM, %d beats. Photo lengths (s): %s", beat_map.bpm, len(beat_map.beats), lengths)
+            return cuts
         except ValueError as exc:
             raise RenderError(str(exc)) from exc
 

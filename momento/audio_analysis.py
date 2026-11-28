@@ -45,6 +45,7 @@ class BeatMap:
     beats: tuple[float, ...]
     bpm: float
     strengths: tuple[float, ...] = ()
+    energy: tuple[float, ...] = ()  # 0 (quiet) .. 1 (epic) per beat
 
     @property
     def period(self) -> float:
@@ -196,6 +197,26 @@ def _extend(beats: Floats, period: float, duration: float) -> Floats:
     return np.asarray([*before[::-1], *beats, *after])
 
 
+def beat_energy(samples: NDArray[np.float32], times: Floats, duration: float) -> Floats:
+    """Loudness around each beat, smoothed over ~2 bars and scaled to 0..1.
+
+    Returns zeros for flat dynamics, so steady music keeps even photo timing.
+    """
+    squares = np.concatenate([[0.0], np.cumsum(samples.astype(np.float64) ** 2)])
+    bounds = np.concatenate([[0.0], (times[1:] + times[:-1]) / 2, [duration]])
+    index = np.clip(np.rint(bounds * SAMPLE_RATE).astype(int), 0, len(samples))
+    counts = np.maximum(np.diff(index), 1)
+    rms = np.sqrt(np.maximum(np.diff(squares[index]), 0.0) / counts)
+    db = 20.0 * np.log10(rms + 1e-5)
+    width = min(8, len(db))
+    kernel = np.ones(width)
+    smooth = np.convolve(db, kernel, mode="same") / np.convolve(np.ones(len(db)), kernel, mode="same")
+    low, high = np.percentile(smooth, [10, 90])
+    if high - low < 3.0:
+        return np.zeros(len(times))
+    return np.clip((smooth - low) / (high - low), 0.0, 1.0)
+
+
 def beats_from_samples(samples: NDArray[np.float32]) -> BeatMap | None:
     """Analyse decoded audio. Returns ``None`` when no steady pulse is found."""
     duration = len(samples) / SAMPLE_RATE
@@ -212,7 +233,8 @@ def beats_from_samples(samples: NDArray[np.float32]) -> BeatMap | None:
         return None
     strengths = envelope[np.clip(np.rint(times / FRAME_SECONDS).astype(int), 0, len(envelope) - 1)]
     bpm = 60.0 / float(np.median(np.diff(times)))
-    return BeatMap(tuple(map(float, times)), bpm, tuple(map(float, strengths)))
+    energy = beat_energy(samples, times, duration)
+    return BeatMap(tuple(map(float, times)), bpm, tuple(map(float, strengths)), tuple(map(float, energy)))
 
 
 def analyse_beats(audio: Path, ffmpeg: str, on_process: ProcessHook | None = None) -> BeatMap | None:
